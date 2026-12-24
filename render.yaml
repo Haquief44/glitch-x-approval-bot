@@ -1,0 +1,32 @@
+services:
+  - type: worker
+    name: glitch-x-approval-bot
+    runtime: python
+    plan: starter
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_IDS
+        value: "8321201239,9046596502"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: glitch-x-approval-db
+          property: connectionString
+      - key: DB_SCHEMA
+        value: ""
+      - key: DEFAULT_CHANNEL_LINK
+        value: "https://t.me/+aJnsst1rTM03NDc1"
+      - key: LOG_LEVEL
+        value: "INFO"
+      - key: BROADCAST_DELAY_SEC
+        value: "0.04"
+
+databases:
+  - name: glitch-x-approval-db
+    region: frankfurt
+    plan: basic-256mb
