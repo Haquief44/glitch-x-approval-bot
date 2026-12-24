@@ -100,6 +100,42 @@ class TestApprovalBotCore(unittest.TestCase):
         self.assertIsNotNone(kb)
         self.assertEqual(len(kb.inline_keyboard[0]), 2)
 
+    def test_template_variables_utf16_entity_offsets(self) -> None:
+        from app.variables import apply_template_variables, build_user_vars
+
+        def u16_slice(s: str, off: int, length: int) -> str:
+            raw = s.encode("utf-16-le")
+            return raw[off * 2 : (off + length) * 2].decode("utf-16-le")
+
+        def u16_len(s: str) -> int:
+            return len(s.encode("utf-16-le")) // 2
+
+        text = "👑 Hi {full_name} ({username}) — ID {user_id} | {mention}"
+        ent_crown = {"type": "custom_emoji", "offset": 0, "length": 2, "custom_emoji_id": "6266995104687330978"}
+        hi_part = "Hi {full_name}"
+        ent_bold = {"type": "bold", "offset": u16_len("👑 "), "length": u16_len(hi_part)}
+        id_off = u16_len(text[: text.index("ID {user_id}")])
+        ent_code = {"type": "code", "offset": id_off, "length": u16_len("ID {user_id}")}
+
+        v = build_user_vars(
+            user_id=987654321,
+            first_name="Arjun",
+            last_name="Nair",
+            username="arjun_vip",
+            channel_title="GLITCH X SHOT",
+            member_no=42,
+        )
+        out_text, out_ents = apply_template_variables(
+            text, [ent_crown, ent_bold, ent_code], v, mention_user_id=987654321
+        )
+        self.assertEqual(out_text, "👑 Hi Arjun Nair (@arjun_vip) — ID 987654321 | @arjun_vip")
+        by_type = {e["type"]: e for e in out_ents}
+        self.assertEqual(u16_slice(out_text, by_type["custom_emoji"]["offset"], by_type["custom_emoji"]["length"]), "👑")
+        self.assertEqual(u16_slice(out_text, by_type["bold"]["offset"], by_type["bold"]["length"]), "Hi Arjun Nair")
+        self.assertEqual(u16_slice(out_text, by_type["code"]["offset"], by_type["code"]["length"]), "ID 987654321")
+        self.assertEqual(u16_slice(out_text, by_type["text_link"]["offset"], by_type["text_link"]["length"]), "@arjun_vip")
+        self.assertEqual(by_type["text_link"]["url"], "tg://user?id=987654321")
+
 
 if __name__ == "__main__":
     unittest.main()

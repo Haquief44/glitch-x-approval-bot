@@ -44,6 +44,8 @@ class Config:
     health_port: int | None
     webhook_secret: str
     public_base_url: str
+    auto_register_channel_id: int | None
+    auto_register_channel_title: str
 
 
 def load_config(*, require_token: bool = True, require_db: bool = True) -> Config:
@@ -87,6 +89,10 @@ def load_config(*, require_token: bool = True, require_db: bool = True) -> Confi
         or os.getenv("RENDER_EXTERNAL_URL", "").strip()
     ).rstrip("/")
 
+    raw_auto_ch = os.getenv("AUTO_REGISTER_CHANNEL_ID", "").strip()
+    auto_register_channel_id = int(raw_auto_ch) if raw_auto_ch.lstrip("-").isdigit() else None
+    auto_register_channel_title = os.getenv("AUTO_REGISTER_CHANNEL_TITLE", "GLITCH X SHOT").strip()
+
     return Config(
         bot_token=bot_token,
         admin_ids=admin_ids,
@@ -99,4 +105,6 @@ def load_config(*, require_token: bool = True, require_db: bool = True) -> Confi
         health_port=health_port,
         webhook_secret=webhook_secret,
         public_base_url=public_base_url,
+        auto_register_channel_id=auto_register_channel_id,
+        auto_register_channel_title=auto_register_channel_title,
     )

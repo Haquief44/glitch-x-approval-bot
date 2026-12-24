@@ -215,9 +215,12 @@ class Database:
                     auto_approve_global BOOLEAN NOT NULL DEFAULT TRUE,
                     welcome_global BOOLEAN NOT NULL DEFAULT TRUE,
                     premium_emojis BOOLEAN NOT NULL DEFAULT TRUE,
+                    admin_join_alerts BOOLEAN NOT NULL DEFAULT TRUE,
                     welcome_delay_sec DOUBLE PRECISION NOT NULL DEFAULT 0.35,
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
+
+                ALTER TABLE {bs} ADD COLUMN IF NOT EXISTS admin_join_alerts BOOLEAN NOT NULL DEFAULT TRUE;
 
                 INSERT INTO {bs} (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
                 """
@@ -230,11 +233,12 @@ class Database:
             "auto_approve_global": True,
             "welcome_global": True,
             "premium_emojis": True,
+            "admin_join_alerts": True,
             "welcome_delay_sec": 0.35,
         }
 
     async def toggle_setting(self, key: str) -> dict[str, Any]:
-        if key not in {"auto_approve_global", "welcome_global", "premium_emojis"}:
+        if key not in {"auto_approve_global", "welcome_global", "premium_emojis", "admin_join_alerts"}:
             raise ValueError(f"Unsupported setting: {key}")
         row = await self.pool.fetchrow(
             f"""
@@ -333,6 +337,16 @@ class Database:
             user_id,
         )
 
+    async def get_broadcast_recipients_full(self) -> list[dict[str, Any]]:
+        rows = await self.pool.fetch(
+            f"""
+            SELECT user_id, username, first_name, last_name FROM {self.t('users')}
+            WHERE opted_out = FALSE AND is_blocked = FALSE AND dm_reachable = TRUE
+            ORDER BY created_at ASC
+            """
+        )
+        return [dict(r) for r in rows]
+
     async def get_broadcast_recipients(self) -> list[int]:
         rows = await self.pool.fetch(
             f"""
@@ -409,11 +423,12 @@ class Database:
         )
         return [dict(r) for r in rows]
 
-    async def increment_channel_approved(self, channel_id: int) -> None:
-        await self.pool.execute(
-            f"UPDATE {self.t('channels')} SET approved_count = approved_count + 1, updated_at = NOW() WHERE channel_id = $1",
+    async def increment_channel_approved(self, channel_id: int) -> int:
+        val = await self.pool.fetchval(
+            f"UPDATE {self.t('channels')} SET approved_count = approved_count + 1, updated_at = NOW() WHERE channel_id = $1 RETURNING approved_count",
             channel_id,
         )
+        return int(val or 0)
 
     # ---------- Join Events (Idempotent Dedupe) ----------
     async def claim_join_event(

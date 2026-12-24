@@ -12,6 +12,7 @@ from app.config import Config
 from app.database import Database
 from app.emojis import render_rich
 from app.media import send_payload_to_chat
+from app.variables import build_user_vars
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +61,7 @@ async def run_broadcast(
 
     settings = await db.get_settings()
     use_premium = bool(settings.get("premium_emojis", True))
-    recipients = await db.get_broadcast_recipients()
+    recipients = await db.get_broadcast_recipients_full()
     total = len(recipients)
 
     await db.mark_broadcast_running(broadcast_id, total)
@@ -86,7 +87,16 @@ async def run_broadcast(
     last_edit = time.monotonic()
     started = time.monotonic()
 
-    for idx, uid in enumerate(recipients, start=1):
+    for idx, rec in enumerate(recipients, start=1):
+        uid = int(rec["user_id"])
+        user_vars = build_user_vars(
+            user_id=uid,
+            first_name=rec.get("first_name") or "Member",
+            last_name=rec.get("last_name") or "",
+            username=rec.get("username") or "",
+            channel_title="GLITCH X SHOT",
+            status_label="VERIFIED MEMBER",
+        )
         user_status = "sent"
         last_err = ""
         for item_idx, item in enumerate(items):
@@ -95,6 +105,8 @@ async def run_broadcast(
                 uid,
                 item,
                 use_premium_emoji=use_premium,
+                variables=user_vars,
+                mention_user_id=uid,
             )
             if status == "sent":
                 if item_idx + 1 < len(items):

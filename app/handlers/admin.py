@@ -117,6 +117,7 @@ async def cb_admin_nav(query: CallbackQuery, bot: Bot, db: Database, config: Con
                 auto_approve=bool(settings.get("auto_approve_global", True)),
                 welcome_on=bool(settings.get("welcome_global", True)),
                 premium_emoji=bool(settings.get("premium_emojis", True)),
+                admin_join_alerts=bool(settings.get("admin_join_alerts", True)),
             ),
         )
     elif section == "info":
@@ -142,7 +143,7 @@ async def cb_toggle_setting(query: CallbackQuery, bot: Bot, db: Database, config
         return
     await query.answer("Updated!")
     key = (query.data or "").split(":", 2)[2]
-    if key not in {"auto_approve_global", "welcome_global", "premium_emojis"}:
+    if key not in {"auto_approve_global", "welcome_global", "premium_emojis", "admin_join_alerts"}:
         return
     updated = await db.toggle_setting(key)
     await send_rich_html(
@@ -154,5 +155,6 @@ async def cb_toggle_setting(query: CallbackQuery, bot: Bot, db: Database, config
             auto_approve=bool(updated.get("auto_approve_global", True)),
             welcome_on=bool(updated.get("welcome_global", True)),
             premium_emoji=bool(updated.get("premium_emojis", True)),
+            admin_join_alerts=bool(updated.get("admin_join_alerts", True)),
         ),
     )

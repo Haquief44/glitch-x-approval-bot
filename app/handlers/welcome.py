@@ -18,6 +18,7 @@ from app.keyboards import (
 from app.media import extract_message_payload, send_payload_to_chat
 from app.security import deny_unauthorized, is_admin
 from app.services import send_rich_html
+from app.variables import VARIABLES_HELP_HTML, build_user_vars
 
 logger = logging.getLogger(__name__)
 router = Router(name="welcome")
@@ -73,7 +74,8 @@ async def cmd_setwelcome(message: Message, bot: Bot, db: Database, config: Confi
         "• Supported: Text, Bold/Italic, Premium Emojis, Photo, Video, Video Note, GIF, Document/PDF, Audio, Voice, Sticker\n"
         "• Add button to latest msg: <code>/button JOIN | https://t.me/...</code>\n"
         "• Multiple buttons same row: <code>/button A | https://a.com || B | https://b.com</code>\n"
-        "• Save &amp; activate: <code>/done</code> | Cancel: <code>/cancel</code>",
+        "• Save &amp; activate: <code>/done</code> | Cancel: <code>/cancel</code>\n\n"
+        f"{VARIABLES_HELP_HTML}",
         use_premium=bool(settings.get("premium_emojis", True)),
     )
 
@@ -228,10 +230,10 @@ async def cmd_previewwelcome(message: Message, bot: Bot, db: Database, config: C
     if not message.from_user or not is_admin(message.from_user.id, config):
         await deny_unauthorized(message)
         return
-    await _send_welcome_preview(bot, db, message.chat.id)
+    await _send_welcome_preview(bot, db, message.chat.id, preview_user=message.from_user)
 
 
-async def _send_welcome_preview(bot: Bot, db: Database, chat_id: int) -> None:
+async def _send_welcome_preview(bot: Bot, db: Database, chat_id: int, preview_user: Any = None) -> None:
     settings = await db.get_settings()
     use_premium = bool(settings.get("premium_emojis", True))
     items = await db.get_welcome_messages(active=True)
@@ -243,14 +245,30 @@ async def _send_welcome_preview(bot: Bot, db: Database, chat_id: int) -> None:
             use_premium=use_premium,
         )
         return
+    preview_vars = build_user_vars(
+        user_id=getattr(preview_user, "id", chat_id),
+        first_name=getattr(preview_user, "first_name", "Member") or "Member",
+        last_name=getattr(preview_user, "last_name", "") or "",
+        username=getattr(preview_user, "username", "") or "",
+        channel_title="GLITCH X SHOT",
+        member_no=1,
+        status_label="VERIFIED MEMBER",
+    )
     await send_rich_html(
         bot,
         chat_id,
-        f"{{{{em:eye}}}} <b>PREVIEW: {len(items)} sequential welcome messages</b>",
+        f"{{{{em:eye}}}} <b>PREVIEW: {len(items)} sequential welcome messages</b> (variables filled with your profile)",
         use_premium=use_premium,
     )
     for item in items:
-        await send_payload_to_chat(bot, chat_id, item, use_premium_emoji=use_premium)
+        await send_payload_to_chat(
+            bot,
+            chat_id,
+            item,
+            use_premium_emoji=use_premium,
+            variables=preview_vars,
+            mention_user_id=getattr(preview_user, "id", chat_id),
+        )
         await asyncio.sleep(0.3)
 
 
@@ -273,7 +291,7 @@ async def cb_welcome_actions(query: CallbackQuery, bot: Bot, db: Database, confi
             use_premium=use_premium,
         )
     elif action == "preview":
-        await _send_welcome_preview(bot, db, query.message.chat.id)
+        await _send_welcome_preview(bot, db, query.message.chat.id, preview_user=query.from_user)
     elif action == "info":
         await _send_welcome_info(bot, db, query.message.chat.id)
     elif action == "clear_ask":

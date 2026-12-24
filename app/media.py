@@ -13,6 +13,7 @@ from aiogram.exceptions import (
 from aiogram.types import Message, MessageEntity
 
 from app.keyboards import build_url_keyboard
+from app.variables import apply_template_variables
 
 logger = logging.getLogger(__name__)
 
@@ -248,15 +249,29 @@ async def send_payload_to_chat(
     *,
     buttons_rows: list[list[dict[str, str]]] | None = None,
     use_premium_emoji: bool = True,
+    variables: dict[str, str] | None = None,
+    mention_user_id: int | None = None,
     max_retries: int = 3,
 ) -> tuple[str, str | None]:
     """
     Send any saved welcome or broadcast payload reliably.
     Returns tuple: ("sent", None) | ("blocked", reason) | ("failed", reason)
-    Handles TelegramRetryAfter flood limits and custom_emoji fallback automatically.
+    Supports dynamic {var} substitution with exact UTF-16 entity offset preservation.
     """
+    raw_text = item.get("text_content")
     raw_entities = item.get("entities_json") if "entities_json" in item else item.get("entities")
-    entities = _deserialize_entities(raw_entities)
+    if variables and raw_text:
+        resolved_text, resolved_raw_entities = apply_template_variables(
+            raw_text,
+            raw_entities,
+            variables,
+            mention_user_id=mention_user_id,
+        )
+        send_item = {**item, "text_content": resolved_text}
+        entities = _deserialize_entities(resolved_raw_entities)
+    else:
+        send_item = item
+        entities = _deserialize_entities(raw_entities)
     if not use_premium_emoji:
         entities = _strip_custom_emoji_entities(entities)
 
@@ -269,7 +284,7 @@ async def send_payload_to_chat(
             await _dispatch_once(
                 bot,
                 chat_id,
-                item,
+                send_item,
                 entities=entities,
                 reply_markup=reply_markup,
             )

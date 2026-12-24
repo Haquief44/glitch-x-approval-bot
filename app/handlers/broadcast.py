@@ -15,6 +15,7 @@ from app.media import extract_message_payload, send_payload_to_chat
 from app.security import deny_unauthorized, is_admin
 from app.services import send_rich_html
 from app.services.broadcaster import run_broadcast
+from app.variables import VARIABLES_HELP_HTML, build_user_vars
 
 router = Router(name="broadcast")
 
@@ -29,7 +30,9 @@ def _get_lock(admin_id: int) -> asyncio.Lock:
     return lk
 
 
-async def send_broadcast_confirm_card(bot: Bot, db: Database, chat_id: int, broadcast_id: int) -> None:
+async def send_broadcast_confirm_card(
+    bot: Bot, db: Database, chat_id: int, broadcast_id: int, preview_user=None
+) -> None:
     bc = await db.get_broadcast(broadcast_id)
     if not bc:
         return
@@ -39,9 +42,24 @@ async def send_broadcast_confirm_card(bot: Bot, db: Database, chat_id: int, broa
     use_premium = bool(settings.get("premium_emojis", True))
     types_summary = ", ".join(it.get("msg_type", "text") for it in items)
     btn_cnt = sum(sum(len(r) for r in (it.get("buttons_json") or [])) for it in items)
+    preview_vars = build_user_vars(
+        user_id=getattr(preview_user, "id", chat_id),
+        first_name=getattr(preview_user, "first_name", "Member") or "Member",
+        last_name=getattr(preview_user, "last_name", "") or "",
+        username=getattr(preview_user, "username", "") or "",
+        channel_title="GLITCH X SHOT",
+        status_label="VERIFIED MEMBER",
+    )
 
     for it in items:
-        await send_payload_to_chat(bot, chat_id, it, use_premium_emoji=use_premium)
+        await send_payload_to_chat(
+            bot,
+            chat_id,
+            it,
+            use_premium_emoji=use_premium,
+            variables=preview_vars,
+            mention_user_id=getattr(preview_user, "id", chat_id),
+        )
         if len(items) > 1:
             await asyncio.sleep(0.25)
 
@@ -79,6 +97,7 @@ async def cmd_broadcast(message: Message, bot: Bot, db: Database, config: Config
         f"• Media alone (Photo, Video, Video Note, GIF, Audio, Voice, Sticker)\n"
         f"• Files alone (APK, PDF, ZIP, Documents)\n"
         f"• Or combine text + media + APK + buttons in one broadcast!\n\n"
+        f"{VARIABLES_HELP_HTML}\n\n"
         f"Cancel ചെയ്യാൻ: <code>/cancel</code>",
         use_premium=bool(settings.get("premium_emojis", True)),
     )
@@ -107,7 +126,7 @@ async def cmd_bcbutton(message: Message, bot: Bot, db: Database, config: Config)
         return
     bid = int(st[1].get("broadcast_id", 0))
     await db.append_button_to_broadcast(bid, row)
-    await send_broadcast_confirm_card(bot, db, message.chat.id, bid)
+    await send_broadcast_confirm_card(bot, db, message.chat.id, bid, preview_user=message.from_user)
 
 
 @router.message(F.chat.type == "private", InDbStateFilter("broadcast_builder"))
@@ -148,10 +167,10 @@ async def capture_broadcast_msg(message: Message, bot: Bot, db: Database, config
                 cur_st = await db.get_admin_state(admin_id)
                 if cur_st and cur_st[0] == "broadcast_builder" and cur_st[1].get("broadcast_id") == bid:
                     await db.set_admin_state(admin_id, "broadcast_confirm", {"broadcast_id": bid})
-                    await send_broadcast_confirm_card(bot, db, message.chat.id, bid)
+                    await send_broadcast_confirm_card(bot, db, message.chat.id, bid, preview_user=message.from_user)
         return
 
-    await send_broadcast_confirm_card(bot, db, message.chat.id, bid)
+    await send_broadcast_confirm_card(bot, db, message.chat.id, bid, preview_user=message.from_user)
 
 
 @router.callback_query(F.data.startswith("bc:"))

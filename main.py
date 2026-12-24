@@ -154,6 +154,34 @@ async def main() -> None:
                 BotCommand(command="broadcast", description="Send bulk broadcast"),
             ]
         )
+        if config.auto_register_channel_id:
+            try:
+                ch = await bot.get_chat(config.auto_register_channel_id)
+                bm = await bot.get_chat_member(ch.id, me.id)
+                if bm.status in {"administrator", "creator"} and (
+                    bm.status == "creator" or getattr(bm, "can_invite_users", False)
+                ):
+                    await db.register_channel(
+                        channel_id=ch.id,
+                        title=ch.title or config.auto_register_channel_title,
+                        username=ch.username or "",
+                        invite_link=config.default_channel_link or "",
+                        added_by=min(config.admin_ids),
+                    )
+                    logger.info(
+                        "Primary channel ensured registered: %s (%s)",
+                        ch.title,
+                        ch.id,
+                    )
+                else:
+                    logger.warning(
+                        "Primary channel %s not auto-registered (bot status=%s)",
+                        ch.id,
+                        bm.status,
+                    )
+            except Exception as exc:
+                logger.warning("Primary channel auto-register check failed: %s", exc)
+
         ready_event.set()
 
         if use_webhook:

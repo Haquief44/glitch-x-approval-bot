@@ -144,7 +144,13 @@ def broadcast_confirm_kb(draft_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def settings_kb(*, auto_approve: bool, welcome_on: bool, premium_emoji: bool) -> InlineKeyboardMarkup:
+def settings_kb(
+    *,
+    auto_approve: bool,
+    welcome_on: bool,
+    premium_emoji: bool,
+    admin_join_alerts: bool = True,
+) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -157,6 +163,12 @@ def settings_kb(*, auto_approve: bool, welcome_on: bool, premium_emoji: bool) ->
                 InlineKeyboardButton(
                     text=f"Welcome Sequence: {'ON ✅' if welcome_on else 'OFF ⛔'}",
                     callback_data="set:toggle:welcome_global",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"Admin Join Alerts: {'ON ✅' if admin_join_alerts else 'OFF ⛔'}",
+                    callback_data="set:toggle:admin_join_alerts",
                 )
             ],
             [
