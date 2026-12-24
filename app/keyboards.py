@@ -134,9 +134,12 @@ def broadcast_confirm_kb(draft_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
+                InlineKeyboardButton(text="➕ Add Another Media / File / Text", callback_data=f"bc:add:{draft_id}"),
+            ],
+            [
                 InlineKeyboardButton(text="✅ Send Broadcast Now", callback_data=f"bc:go:{draft_id}"),
                 InlineKeyboardButton(text="❌ Cancel", callback_data=f"bc:cancel:{draft_id}"),
-            ]
+            ],
         ]
     )
 

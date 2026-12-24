@@ -75,6 +75,7 @@ class Database:
         a = self.t("admin_states")
         j = self.t("join_events")
         b = self.t("broadcasts")
+        bi = self.t("broadcast_items")
         d = self.t("delivery_logs")
         s = self.t("security_events")
         bs = self.t("bot_settings")
@@ -171,6 +172,22 @@ class Database:
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     completed_at TIMESTAMPTZ NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS {bi} (
+                    id SERIAL PRIMARY KEY,
+                    broadcast_id INTEGER NOT NULL REFERENCES {b}(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    msg_type TEXT NOT NULL,
+                    file_id TEXT NULL,
+                    text_content TEXT NULL,
+                    entities_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    buttons_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    src_chat_id BIGINT NULL,
+                    src_message_id BIGINT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+                CREATE INDEX IF NOT EXISTS idx_broadcast_items_pos
+                    ON {bi} (broadcast_id, position);
 
                 CREATE TABLE IF NOT EXISTS {d} (
                     id SERIAL PRIMARY KEY,
@@ -479,31 +496,35 @@ class Database:
 
     async def add_welcome_draft_item(self, payload: dict[str, Any], created_by: int) -> tuple[int, int]:
         w = self.t("welcome_messages")
-        pos = int(
-            (await self.pool.fetchval(f"SELECT COALESCE(MAX(position), 0) + 1 FROM {w} WHERE is_active = FALSE"))
-            or 1
-        )
-        msg_id = await self.pool.fetchval(
-            f"""
-            INSERT INTO {w} (
-                channel_id, position, is_active, msg_type, file_id, text_content,
-                entities_json, buttons_json, src_chat_id, src_message_id, created_by
-            ) VALUES (
-                NULL, $1, FALSE, $2, $3, $4,
-                $5::jsonb, '[]'::jsonb, $6, $7, $8
-            )
-            RETURNING id
-            """,
-            pos,
-            payload["msg_type"],
-            payload.get("file_id"),
-            payload.get("text_content"),
-            json.dumps(payload.get("entities") or [], ensure_ascii=False),
-            payload.get("src_chat_id"),
-            payload.get("src_message_id"),
-            created_by,
-        )
-        return int(msg_id), pos
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("SELECT pg_advisory_xact_lock(7711223344::bigint)")
+                pos = int(
+                    (await conn.fetchval(f"SELECT COALESCE(MAX(position), 0) + 1 FROM {w} WHERE is_active = FALSE"))
+                    or 1
+                )
+                msg_id = await conn.fetchval(
+                    f"""
+                    INSERT INTO {w} (
+                        channel_id, position, is_active, msg_type, file_id, text_content,
+                        entities_json, buttons_json, src_chat_id, src_message_id, created_by
+                    ) VALUES (
+                        NULL, $1, FALSE, $2, $3, $4,
+                        $5::jsonb, $9::jsonb, $6, $7, $8
+                    )
+                    RETURNING id
+                    """,
+                    pos,
+                    payload["msg_type"],
+                    payload.get("file_id"),
+                    payload.get("text_content"),
+                    json.dumps(payload.get("entities") or [], ensure_ascii=False),
+                    payload.get("src_chat_id"),
+                    payload.get("src_message_id"),
+                    created_by,
+                    json.dumps(payload.get("buttons") or [], ensure_ascii=False),
+                )
+                return int(msg_id), pos
 
     async def append_button_to_last_draft(self, row_buttons: list[dict[str, str]]) -> int | None:
         w = self.t("welcome_messages")
@@ -573,40 +594,142 @@ class Database:
             out.append(d)
         return out
 
-    # ---------- Broadcasts ----------
+    # ---------- Broadcasts (Single & Multi-Item / Album Combinations) ----------
     async def create_broadcast_draft(self, code: str, admin_id: int, payload: dict[str, Any]) -> int:
-        bid = await self.pool.fetchval(
+        b = self.t("broadcasts")
+        bi = self.t("broadcast_items")
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                bid = await conn.fetchval(
+                    f"""
+                    INSERT INTO {b} (
+                        code, created_by, msg_type, file_id, text_content,
+                        entities_json, buttons_json, src_chat_id, src_message_id, status
+                    ) VALUES (
+                        $1, $2, $3, $4, $5,
+                        $6::jsonb, $7::jsonb, $8, $9, 'draft'
+                    )
+                    RETURNING id
+                    """,
+                    code,
+                    admin_id,
+                    payload["msg_type"],
+                    payload.get("file_id"),
+                    payload.get("text_content"),
+                    json.dumps(payload.get("entities") or [], ensure_ascii=False),
+                    json.dumps(payload.get("buttons") or [], ensure_ascii=False),
+                    payload.get("src_chat_id"),
+                    payload.get("src_message_id"),
+                )
+                await conn.execute(
+                    f"""
+                    INSERT INTO {bi} (
+                        broadcast_id, position, msg_type, file_id, text_content,
+                        entities_json, buttons_json, src_chat_id, src_message_id
+                    ) VALUES (
+                        $1, 1, $2, $3, $4,
+                        $5::jsonb, $6::jsonb, $7, $8
+                    )
+                    """,
+                    int(bid),
+                    payload["msg_type"],
+                    payload.get("file_id"),
+                    payload.get("text_content"),
+                    json.dumps(payload.get("entities") or [], ensure_ascii=False),
+                    json.dumps(payload.get("buttons") or [], ensure_ascii=False),
+                    payload.get("src_chat_id"),
+                    payload.get("src_message_id"),
+                )
+                return int(bid)
+
+    async def add_broadcast_item(self, broadcast_id: int, payload: dict[str, Any]) -> int:
+        bi = self.t("broadcast_items")
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("SELECT pg_advisory_xact_lock($1::bigint)", 8811220000 + int(broadcast_id))
+                pos = int(
+                    (await conn.fetchval(f"SELECT COALESCE(MAX(position), 0) + 1 FROM {bi} WHERE broadcast_id = $1", broadcast_id))
+                    or 1
+                )
+                await conn.execute(
+                    f"""
+                    INSERT INTO {bi} (
+                        broadcast_id, position, msg_type, file_id, text_content,
+                        entities_json, buttons_json, src_chat_id, src_message_id
+                    ) VALUES (
+                        $1, $2, $3, $4, $5,
+                        $6::jsonb, $7::jsonb, $8, $9
+                    )
+                    """,
+                    int(broadcast_id),
+                    pos,
+                    payload["msg_type"],
+                    payload.get("file_id"),
+                    payload.get("text_content"),
+                    json.dumps(payload.get("entities") or [], ensure_ascii=False),
+                    json.dumps(payload.get("buttons") or [], ensure_ascii=False),
+                    payload.get("src_chat_id"),
+                    payload.get("src_message_id"),
+                )
+                return pos
+
+    async def get_broadcast_items(self, broadcast_id: int) -> list[dict[str, Any]]:
+        rows = await self.pool.fetch(
             f"""
-            INSERT INTO {self.t('broadcasts')} (
-                code, created_by, msg_type, file_id, text_content,
-                entities_json, buttons_json, src_chat_id, src_message_id, status
-            ) VALUES (
-                $1, $2, $3, $4, $5,
-                $6::jsonb, $7::jsonb, $8, $9, 'draft'
-            )
-            RETURNING id
+            SELECT * FROM {self.t('broadcast_items')}
+            WHERE broadcast_id = $1
+            ORDER BY position ASC, id ASC
             """,
-            code,
-            admin_id,
-            payload["msg_type"],
-            payload.get("file_id"),
-            payload.get("text_content"),
-            json.dumps(payload.get("entities") or [], ensure_ascii=False),
-            json.dumps(payload.get("buttons") or [], ensure_ascii=False),
-            payload.get("src_chat_id"),
-            payload.get("src_message_id"),
+            broadcast_id,
         )
-        return int(bid)
+        if not rows:
+            bc = await self.get_broadcast(broadcast_id)
+            return [bc] if bc else []
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            for k in ("entities_json", "buttons_json"):
+                if isinstance(d.get(k), str):
+                    d[k] = json.loads(d[k])
+            out.append(d)
+        return out
 
     async def append_button_to_broadcast(self, broadcast_id: int, row_buttons: list[dict[str, str]]) -> bool:
         b = self.t("broadcasts")
-        row = await self.pool.fetchrow(
-            f"SELECT buttons_json FROM {b} WHERE id = $1 AND status = 'draft'",
+        bi = self.t("broadcast_items")
+        bc_row = await self.pool.fetchrow(
+            f"SELECT id, buttons_json FROM {b} WHERE id = $1 AND status = 'draft'",
             broadcast_id,
         )
-        if not row:
+        if not bc_row:
             return False
-        existing = row["buttons_json"]
+        item_row = await self.pool.fetchrow(
+            f"""
+            SELECT id, position, buttons_json FROM {bi}
+            WHERE broadcast_id = $1
+            ORDER BY position DESC LIMIT 1
+            """,
+            broadcast_id,
+        )
+        if item_row:
+            existing = item_row["buttons_json"]
+            if isinstance(existing, str):
+                existing = json.loads(existing)
+            buttons = list(existing or [])
+            buttons.append(row_buttons)
+            await self.pool.execute(
+                f"UPDATE {bi} SET buttons_json = $2::jsonb WHERE id = $1",
+                item_row["id"],
+                json.dumps(buttons, ensure_ascii=False),
+            )
+            if int(item_row["position"]) == 1:
+                await self.pool.execute(
+                    f"UPDATE {b} SET buttons_json = $2::jsonb WHERE id = $1",
+                    broadcast_id,
+                    json.dumps(buttons, ensure_ascii=False),
+                )
+            return True
+        existing = bc_row["buttons_json"]
         if isinstance(existing, str):
             existing = json.loads(existing)
         buttons = list(existing or [])

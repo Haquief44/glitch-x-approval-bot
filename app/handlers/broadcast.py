@@ -18,27 +18,44 @@ from app.services.broadcaster import run_broadcast
 
 router = Router(name="broadcast")
 
+_bc_locks: dict[int, asyncio.Lock] = {}
+
+
+def _get_lock(admin_id: int) -> asyncio.Lock:
+    lk = _bc_locks.get(admin_id)
+    if lk is None:
+        lk = asyncio.Lock()
+        _bc_locks[admin_id] = lk
+    return lk
+
 
 async def send_broadcast_confirm_card(bot: Bot, db: Database, chat_id: int, broadcast_id: int) -> None:
     bc = await db.get_broadcast(broadcast_id)
     if not bc:
         return
+    items = await db.get_broadcast_items(broadcast_id)
     eligible = await db.count_eligible_recipients()
     settings = await db.get_settings()
     use_premium = bool(settings.get("premium_emojis", True))
-    btn_cnt = sum(len(r) for r in (bc.get("buttons_json") or []))
+    types_summary = ", ".join(it.get("msg_type", "text") for it in items)
+    btn_cnt = sum(sum(len(r) for r in (it.get("buttons_json") or [])) for it in items)
 
-    await send_payload_to_chat(bot, chat_id, bc, use_premium_emoji=use_premium)
+    for it in items:
+        await send_payload_to_chat(bot, chat_id, it, use_premium_emoji=use_premium)
+        if len(items) > 1:
+            await asyncio.sleep(0.25)
+
     await send_rich_html(
         bot,
         chat_id,
         f"{{{{em:announce}}}} <b>CONFIRM BROADCAST — <code>{bc['code']}</code></b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
-        f"• <b>Message Type:</b> <code>{bc['msg_type']}</code>\n"
+        f"• <b>Total Items:</b> <b>{len(items)}</b> (<code>{types_summary}</code>)\n"
         f"• <b>Inline Buttons:</b> <b>{btn_cnt}</b>\n"
         f"• <b>Total Eligible Users:</b> <b>{eligible}</b>\n\n"
-        f"Optional: button add ചെയ്യാൻ <code>/button LABEL | https://...</code> (അല്ലെങ്കിൽ <code>/bcbutton</code>).\n"
-        f"Confirm ചെയ്താൽ opted-in users-ന് എല്ലാം send ചെയ്യും.",
+        f"• Button on latest item: <code>/button LABEL | https://...</code>\n"
+        f"• Combine media/APK/files/text: tap <b>➕ Add Another Media / File / Text</b>\n"
+        f"Confirm ചെയ്താൽ opted-in users-ന് sequence ആയി send ചെയ്യും.",
         use_premium=use_premium,
         reply_markup=broadcast_confirm_kb(broadcast_id),
     )
@@ -58,8 +75,10 @@ async def cmd_broadcast(message: Message, bot: Bot, db: Database, config: Config
         f"{{{{em:announce}}}} <b>ADVANCED BROADCAST STUDIO</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
         f"• <b>Eligible Users:</b> <b>{eligible}</b>\n\n"
-        f"Broadcast ചെയ്യേണ്ട message അയക്കുകയോ <b>forward</b> ചെയ്യുകയോ ചെയ്യൂ:\n"
-        f"Text, Premium Emojis, Photo, Video, GIF, PDF/Document, Audio, Voice, Sticker.\n\n"
+        f"Send or forward ANY single item, album, or combination:\n"
+        f"• Media alone (Photo, Video, Video Note, GIF, Audio, Voice, Sticker)\n"
+        f"• Files alone (APK, PDF, ZIP, Documents)\n"
+        f"• Or combine text + media + APK + buttons in one broadcast!\n\n"
         f"Cancel ചെയ്യാൻ: <code>/cancel</code>",
         use_premium=bool(settings.get("premium_emojis", True)),
     )
@@ -74,7 +93,12 @@ async def cmd_bcbutton(message: Message, bot: Bot, db: Database, config: Config)
     use_premium = bool(settings.get("premium_emojis", True))
     st = await db.get_admin_state(message.from_user.id)
     if not st or st[0] != "broadcast_confirm":
-        await send_rich_html(bot, message.chat.id, "{{em:warn}} ആദ്യം <code>/broadcast</code> അയച്ച് message select ചെയ്യൂ.", use_premium=use_premium)
+        await send_rich_html(
+            bot,
+            message.chat.id,
+            "{{em:warn}} ആദ്യം <code>/broadcast</code> അയച്ച് message select ചെയ്യൂ.",
+            use_premium=use_premium,
+        )
         return
     parts = (message.text or "").split(maxsplit=1)
     row, err = parse_button_row(parts[1] if len(parts) > 1 else "")
@@ -88,10 +112,45 @@ async def cmd_bcbutton(message: Message, bot: Bot, db: Database, config: Config)
 
 @router.message(F.chat.type == "private", InDbStateFilter("broadcast_builder"))
 async def capture_broadcast_msg(message: Message, bot: Bot, db: Database, config: Config) -> None:
-    payload = extract_message_payload(message)
-    code = f"BC-{secrets.token_hex(3).upper()}"
-    bid = await db.create_broadcast_draft(code, message.from_user.id, payload)
-    await db.set_admin_state(message.from_user.id, "broadcast_confirm", {"broadcast_id": bid})
+    admin_id = message.from_user.id
+    mgid = message.media_group_id
+    need_album_flush = False
+    bid = 0
+
+    async with _get_lock(admin_id):
+        payload = extract_message_payload(message)
+        st = await db.get_admin_state(admin_id)
+        data = st[1] if st else {}
+        existing_bid = data.get("broadcast_id")
+
+        if existing_bid:
+            bid = int(existing_bid)
+            pos = await db.add_broadcast_item(bid, payload)
+        else:
+            code = f"BC-{secrets.token_hex(3).upper()}"
+            bid = await db.create_broadcast_draft(code, admin_id, payload)
+            pos = 1
+
+        if mgid:
+            await db.set_admin_state(
+                admin_id,
+                "broadcast_builder",
+                {"broadcast_id": bid, "media_group_id": mgid},
+            )
+            need_album_flush = (pos == 1) or (data.get("media_group_id") != mgid)
+        else:
+            await db.set_admin_state(admin_id, "broadcast_confirm", {"broadcast_id": bid})
+
+    if mgid:
+        if need_album_flush:
+            await asyncio.sleep(1.0)
+            async with _get_lock(admin_id):
+                cur_st = await db.get_admin_state(admin_id)
+                if cur_st and cur_st[0] == "broadcast_builder" and cur_st[1].get("broadcast_id") == bid:
+                    await db.set_admin_state(admin_id, "broadcast_confirm", {"broadcast_id": bid})
+                    await send_broadcast_confirm_card(bot, db, message.chat.id, bid)
+        return
+
     await send_broadcast_confirm_card(bot, db, message.chat.id, bid)
 
 
@@ -107,6 +166,16 @@ async def cb_broadcast_actions(query: CallbackQuery, bot: Bot, db: Database, con
     action, bid = parts[1], int(parts[2])
     settings = await db.get_settings()
     use_premium = bool(settings.get("premium_emojis", True))
+
+    if action == "add":
+        await db.set_admin_state(query.from_user.id, "broadcast_builder", {"broadcast_id": bid})
+        await send_rich_html(
+            bot,
+            query.message.chat.id,
+            "{{em:spark}} <b>Send the next item</b> (text, photo, video, APK, PDF, audio, voice, sticker, GIF, or album) to append to this broadcast — or <code>/cancel</code>.",
+            use_premium=use_premium,
+        )
+        return
 
     if action == "cancel":
         await db.cancel_broadcast(bid)

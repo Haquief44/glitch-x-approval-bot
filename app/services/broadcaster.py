@@ -49,10 +49,14 @@ async def run_broadcast(
     admin_chat_id: int,
     progress_message_id: int,
 ) -> dict[str, Any]:
-    """Execute async bulk broadcast to all opted-in reachable users with live progress & logs."""
+    """Execute async bulk broadcast (single item or multi-media/file/text sequence) with live progress & logs."""
     bc = await db.get_broadcast(broadcast_id)
     if not bc or bc.get("status") != "draft":
         return {"ok": False, "error": "Broadcast draft not found or already executed"}
+
+    items = await db.get_broadcast_items(broadcast_id)
+    if not items:
+        return {"ok": False, "error": "Broadcast contains no items"}
 
     settings = await db.get_settings()
     use_premium = bool(settings.get("premium_emojis", True))
@@ -83,22 +87,33 @@ async def run_broadcast(
     started = time.monotonic()
 
     for idx, uid in enumerate(recipients, start=1):
-        status, err = await send_payload_to_chat(
-            bot,
-            uid,
-            bc,
-            use_premium_emoji=use_premium,
-        )
-        if status == "sent":
+        user_status = "sent"
+        last_err = ""
+        for item_idx, item in enumerate(items):
+            status, err = await send_payload_to_chat(
+                bot,
+                uid,
+                item,
+                use_premium_emoji=use_premium,
+            )
+            if status == "sent":
+                if item_idx + 1 < len(items):
+                    await asyncio.sleep(0.15)
+            else:
+                user_status = status
+                last_err = err or ""
+                break
+
+        if user_status == "sent":
             sent += 1
             log_buffer.append((broadcast_id, uid, "sent", ""))
-        elif status == "blocked":
+        elif user_status == "blocked":
             blocked += 1
             await db.mark_user_blocked(uid, True)
-            log_buffer.append((broadcast_id, uid, "blocked", (err or "")[:300]))
+            log_buffer.append((broadcast_id, uid, "blocked", last_err[:300]))
         else:
             failed += 1
-            log_buffer.append((broadcast_id, uid, "failed", (err or "")[:300]))
+            log_buffer.append((broadcast_id, uid, "failed", last_err[:300]))
 
         if len(log_buffer) >= 50:
             await db.log_delivery_batch(log_buffer)
@@ -114,7 +129,7 @@ async def run_broadcast(
                 progress_message_id,
                 f"{{{{em:announce}}}} <b>BROADCAST RUNNING... ({pct}%)</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━\n"
-                f"Progress: <b>{idx}/{total}</b>\n"
+                f"Items/User: <b>{len(items)}</b>  |  Progress: <b>{idx}/{total}</b>\n"
                 f"{{{{em:check}}}} Sent: <b>{sent}</b>  |  {{{{em:ban}}}} Blocked: <b>{blocked}</b>  |  {{{{em:warn}}}} Failed: <b>{failed}</b>",
                 use_premium=use_premium,
             )
@@ -138,6 +153,7 @@ async def run_broadcast(
     report = (
         f"{{{{em:trophy}}}} <b>BROADCAST COMPLETED — <code>{bc['code']}</code></b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
+        f"📦 Items per User: <b>{len(items)}</b>\n"
         f"👥 Total Recipients: <b>{total}</b>\n"
         f"{{{{em:green_ok}}}} Delivered: <b>{sent}</b>\n"
         f"{{{{em:ban}}}} Blocked / Unavailable: <b>{blocked}</b>\n"
@@ -154,6 +170,7 @@ async def run_broadcast(
     return {
         "ok": True,
         "code": bc["code"],
+        "items": len(items),
         "total": total,
         "sent": sent,
         "blocked": blocked,
