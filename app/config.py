@@ -42,6 +42,8 @@ class Config:
     broadcast_delay_sec: float
     approval_dedupe_seconds: int
     health_port: int | None
+    webhook_secret: str
+    public_base_url: str
 
 
 def load_config(*, require_token: bool = True, require_db: bool = True) -> Config:
@@ -79,6 +81,12 @@ def load_config(*, require_token: bool = True, require_db: bool = True) -> Confi
     port_raw = os.getenv("PORT", "").strip()
     health_port = int(port_raw) if port_raw.isdigit() and int(port_raw) > 0 else None
 
+    webhook_secret = os.getenv("WEBHOOK_SECRET", "").strip()
+    public_base_url = (
+        os.getenv("PUBLIC_BASE_URL", "").strip()
+        or os.getenv("RENDER_EXTERNAL_URL", "").strip()
+    ).rstrip("/")
+
     return Config(
         bot_token=bot_token,
         admin_ids=admin_ids,
@@ -89,4 +97,6 @@ def load_config(*, require_token: bool = True, require_db: bool = True) -> Confi
         broadcast_delay_sec=broadcast_delay_sec,
         approval_dedupe_seconds=approval_dedupe_seconds,
         health_port=health_port,
+        webhook_secret=webhook_secret,
+        public_base_url=public_base_url,
     )
