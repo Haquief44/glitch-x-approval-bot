@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import ssl as _ssl
 from datetime import datetime, timezone
 from typing import Any
 
@@ -27,25 +28,24 @@ def _should_use_ssl(db_url: str) -> bool:
 class Database:
     def __init__(self, database_url: str, schema: str = "") -> None:
         self.database_url = database_url
-        self.schema = schema
+        self.schema = schema.strip()
         self._pool: asyncpg.Pool | None = None
+
+    def t(self, table: str) -> str:
+        """Return strictly schema-qualified SQL table name so poolers never fall back to public."""
+        if self.schema:
+            return f'"{self.schema}"."{table}"'
+        return f'"{table}"'
 
     async def connect(self) -> None:
         use_ssl = _should_use_ssl(self.database_url)
-        # Strip sslmode query param if using Supabase pooler so explicit ssl='require' works safely
         dsn = self.database_url
         ssl_opt: Any = "require" if use_ssl else False
         if use_ssl and ".supabase." in dsn.lower():
-            import ssl as _ssl
             ctx = _ssl.create_default_context()
             ctx.check_hostname = False
             ctx.verify_mode = _ssl.CERT_NONE
             ssl_opt = ctx
-
-        async def _init_conn(conn: asyncpg.Connection) -> None:
-            if self.schema:
-                await conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{self.schema}"')
-                await conn.execute(f'SET search_path TO "{self.schema}"')
 
         self._pool = await asyncpg.create_pool(
             dsn=dsn,
@@ -53,10 +53,9 @@ class Database:
             min_size=1,
             max_size=10,
             command_timeout=30,
-            init=_init_conn if self.schema else None,
         )
         await self.init_schema()
-        logger.info("PostgreSQL connected (schema=%s)", self.schema or "public")
+        logger.info("PostgreSQL connected (schema=%s, qualified=True)", self.schema or "public")
 
     async def close(self) -> None:
         if self._pool:
@@ -70,14 +69,23 @@ class Database:
         return self._pool
 
     async def init_schema(self) -> None:
+        u = self.t("users")
+        c = self.t("channels")
+        w = self.t("welcome_messages")
+        a = self.t("admin_states")
+        j = self.t("join_events")
+        b = self.t("broadcasts")
+        d = self.t("delivery_logs")
+        s = self.t("security_events")
+        bs = self.t("bot_settings")
+
         async with self.pool.acquire() as conn:
             if self.schema:
                 await conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{self.schema}"')
-                await conn.execute(f'SET search_path TO "{self.schema}"')
 
             await conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS users (
+                f"""
+                CREATE TABLE IF NOT EXISTS {u} (
                     user_id BIGINT PRIMARY KEY,
                     username TEXT NOT NULL DEFAULT '',
                     first_name TEXT NOT NULL DEFAULT 'User',
@@ -90,7 +98,7 @@ class Database:
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
 
-                CREATE TABLE IF NOT EXISTS channels (
+                CREATE TABLE IF NOT EXISTS {c} (
                     channel_id BIGINT PRIMARY KEY,
                     title TEXT NOT NULL,
                     username TEXT NOT NULL DEFAULT '',
@@ -104,7 +112,7 @@ class Database:
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
 
-                CREATE TABLE IF NOT EXISTS welcome_messages (
+                CREATE TABLE IF NOT EXISTS {w} (
                     id SERIAL PRIMARY KEY,
                     channel_id BIGINT NULL,
                     position INTEGER NOT NULL,
@@ -120,16 +128,16 @@ class Database:
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
                 CREATE INDEX IF NOT EXISTS idx_welcome_active_pos
-                    ON welcome_messages (is_active, position);
+                    ON {w} (is_active, position);
 
-                CREATE TABLE IF NOT EXISTS admin_states (
+                CREATE TABLE IF NOT EXISTS {a} (
                     admin_id BIGINT PRIMARY KEY,
                     state TEXT NOT NULL,
-                    data_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    data_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
 
-                CREATE TABLE IF NOT EXISTS join_events (
+                CREATE TABLE IF NOT EXISTS {j} (
                     id SERIAL PRIMARY KEY,
                     channel_id BIGINT NOT NULL,
                     user_id BIGINT NOT NULL,
@@ -142,9 +150,9 @@ class Database:
                     processed_at TIMESTAMPTZ NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_join_events_dedupe
-                    ON join_events (channel_id, user_id, created_at DESC);
+                    ON {j} (channel_id, user_id, created_at DESC);
 
-                CREATE TABLE IF NOT EXISTS broadcasts (
+                CREATE TABLE IF NOT EXISTS {b} (
                     id SERIAL PRIMARY KEY,
                     code TEXT UNIQUE NOT NULL,
                     created_by BIGINT NOT NULL,
@@ -164,18 +172,18 @@ class Database:
                     completed_at TIMESTAMPTZ NULL
                 );
 
-                CREATE TABLE IF NOT EXISTS delivery_logs (
+                CREATE TABLE IF NOT EXISTS {d} (
                     id SERIAL PRIMARY KEY,
-                    broadcast_id INTEGER NOT NULL REFERENCES broadcasts(id) ON DELETE CASCADE,
+                    broadcast_id INTEGER NOT NULL REFERENCES {b}(id) ON DELETE CASCADE,
                     user_id BIGINT NOT NULL,
                     status TEXT NOT NULL,
                     error_message TEXT NOT NULL DEFAULT '',
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
                 CREATE INDEX IF NOT EXISTS idx_delivery_logs_bc
-                    ON delivery_logs (broadcast_id, status);
+                    ON {d} (broadcast_id, status);
 
-                CREATE TABLE IF NOT EXISTS security_events (
+                CREATE TABLE IF NOT EXISTS {s} (
                     id SERIAL PRIMARY KEY,
                     event_type TEXT NOT NULL,
                     actor_id BIGINT NULL,
@@ -185,7 +193,7 @@ class Database:
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
 
-                CREATE TABLE IF NOT EXISTS bot_settings (
+                CREATE TABLE IF NOT EXISTS {bs} (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     auto_approve_global BOOLEAN NOT NULL DEFAULT TRUE,
                     welcome_global BOOLEAN NOT NULL DEFAULT TRUE,
@@ -194,13 +202,13 @@ class Database:
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
 
-                INSERT INTO bot_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+                INSERT INTO {bs} (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
                 """
             )
 
     # ---------- Settings ----------
     async def get_settings(self) -> dict[str, Any]:
-        row = await self.pool.fetchrow("SELECT * FROM bot_settings WHERE id = 1")
+        row = await self.pool.fetchrow(f"SELECT * FROM {self.t('bot_settings')} WHERE id = 1")
         return dict(row) if row else {
             "auto_approve_global": True,
             "welcome_global": True,
@@ -213,7 +221,7 @@ class Database:
             raise ValueError(f"Unsupported setting: {key}")
         row = await self.pool.fetchrow(
             f"""
-            UPDATE bot_settings
+            UPDATE {self.t('bot_settings')}
             SET {key} = NOT {key}, updated_at = NOW()
             WHERE id = 1
             RETURNING *
@@ -224,7 +232,8 @@ class Database:
     # ---------- Admin Persistent State ----------
     async def get_admin_state(self, admin_id: int) -> tuple[str, dict[str, Any]] | None:
         row = await self.pool.fetchrow(
-            "SELECT state, data_json FROM admin_states WHERE admin_id = $1", admin_id
+            f"SELECT state, data_json FROM {self.t('admin_states')} WHERE admin_id = $1",
+            admin_id,
         )
         if not row:
             return None
@@ -236,8 +245,8 @@ class Database:
     async def set_admin_state(self, admin_id: int, state: str, data: dict[str, Any] | None = None) -> None:
         payload = json.dumps(data or {}, ensure_ascii=False)
         await self.pool.execute(
-            """
-            INSERT INTO admin_states (admin_id, state, data_json, updated_at)
+            f"""
+            INSERT INTO {self.t('admin_states')} (admin_id, state, data_json, updated_at)
             VALUES ($1, $2, $3::jsonb, NOW())
             ON CONFLICT (admin_id) DO UPDATE SET
                 state = EXCLUDED.state,
@@ -250,7 +259,7 @@ class Database:
         )
 
     async def clear_admin_state(self, admin_id: int) -> None:
-        await self.pool.execute("DELETE FROM admin_states WHERE admin_id = $1", admin_id)
+        await self.pool.execute(f"DELETE FROM {self.t('admin_states')} WHERE admin_id = $1", admin_id)
 
     # ---------- Users ----------
     async def upsert_user(
@@ -264,17 +273,18 @@ class Database:
         opt_in: bool | None = None,
         dm_reachable: bool | None = None,
     ) -> None:
+        u = self.t("users")
         await self.pool.execute(
-            """
-            INSERT INTO users (user_id, username, first_name, last_name, source, opted_out, is_blocked, dm_reachable)
+            f"""
+            INSERT INTO {u} (user_id, username, first_name, last_name, source, opted_out, is_blocked, dm_reachable)
             VALUES ($1, $2, $3, $4, $5, FALSE, FALSE, COALESCE($7, TRUE))
             ON CONFLICT (user_id) DO UPDATE SET
-                username = CASE WHEN EXCLUDED.username <> '' THEN EXCLUDED.username ELSE users.username END,
-                first_name = CASE WHEN EXCLUDED.first_name <> '' THEN EXCLUDED.first_name ELSE users.first_name END,
-                last_name = CASE WHEN EXCLUDED.last_name <> '' THEN EXCLUDED.last_name ELSE users.last_name END,
-                opted_out = CASE WHEN $6::boolean IS TRUE THEN FALSE ELSE users.opted_out END,
-                is_blocked = CASE WHEN $6::boolean IS TRUE THEN FALSE ELSE users.is_blocked END,
-                dm_reachable = COALESCE($7::boolean, users.dm_reachable),
+                username = CASE WHEN EXCLUDED.username <> '' THEN EXCLUDED.username ELSE {u}.username END,
+                first_name = CASE WHEN EXCLUDED.first_name <> '' THEN EXCLUDED.first_name ELSE {u}.first_name END,
+                last_name = CASE WHEN EXCLUDED.last_name <> '' THEN EXCLUDED.last_name ELSE {u}.last_name END,
+                opted_out = CASE WHEN $6::boolean IS TRUE THEN FALSE ELSE {u}.opted_out END,
+                is_blocked = CASE WHEN $6::boolean IS TRUE THEN FALSE ELSE {u}.is_blocked END,
+                dm_reachable = COALESCE($7::boolean, {u}.dm_reachable),
                 updated_at = NOW()
             """,
             user_id,
@@ -288,22 +298,28 @@ class Database:
 
     async def set_user_opt_out(self, user_id: int, opted_out: bool) -> None:
         await self.pool.execute(
-            "UPDATE users SET opted_out = $2, updated_at = NOW() WHERE user_id = $1",
+            f"UPDATE {self.t('users')} SET opted_out = $2, updated_at = NOW() WHERE user_id = $1",
             user_id,
             opted_out,
         )
 
     async def mark_user_blocked(self, user_id: int, blocked: bool = True) -> None:
         await self.pool.execute(
-            "UPDATE users SET is_blocked = $2, dm_reachable = NOT $2, updated_at = NOW() WHERE user_id = $1",
+            f"UPDATE {self.t('users')} SET is_blocked = $2, dm_reachable = NOT $2, updated_at = NOW() WHERE user_id = $1",
             user_id,
             blocked,
         )
 
+    async def mark_user_dm_unreachable(self, user_id: int) -> None:
+        await self.pool.execute(
+            f"UPDATE {self.t('users')} SET dm_reachable = FALSE, updated_at = NOW() WHERE user_id = $1",
+            user_id,
+        )
+
     async def get_broadcast_recipients(self) -> list[int]:
         rows = await self.pool.fetch(
-            """
-            SELECT user_id FROM users
+            f"""
+            SELECT user_id FROM {self.t('users')}
             WHERE opted_out = FALSE AND is_blocked = FALSE AND dm_reachable = TRUE
             ORDER BY created_at ASC
             """
@@ -312,8 +328,8 @@ class Database:
 
     async def count_eligible_recipients(self) -> int:
         val = await self.pool.fetchval(
-            """
-            SELECT COUNT(*)::int FROM users
+            f"""
+            SELECT COUNT(*)::int FROM {self.t('users')}
             WHERE opted_out = FALSE AND is_blocked = FALSE AND dm_reachable = TRUE
             """
         )
@@ -329,14 +345,15 @@ class Database:
         invite_link: str,
         added_by: int,
     ) -> dict[str, Any]:
+        c = self.t("channels")
         row = await self.pool.fetchrow(
-            """
-            INSERT INTO channels (channel_id, title, username, invite_link, added_by, auto_approve, welcome_enabled, is_active)
+            f"""
+            INSERT INTO {c} (channel_id, title, username, invite_link, added_by, auto_approve, welcome_enabled, is_active)
             VALUES ($1, $2, $3, $4, $5, TRUE, TRUE, TRUE)
             ON CONFLICT (channel_id) DO UPDATE SET
                 title = EXCLUDED.title,
                 username = EXCLUDED.username,
-                invite_link = CASE WHEN EXCLUDED.invite_link <> '' THEN EXCLUDED.invite_link ELSE channels.invite_link END,
+                invite_link = CASE WHEN EXCLUDED.invite_link <> '' THEN EXCLUDED.invite_link ELSE {c}.invite_link END,
                 is_active = TRUE,
                 updated_at = NOW()
             RETURNING *
@@ -349,21 +366,35 @@ class Database:
         )
         return dict(row)
 
+    async def toggle_channel_flag(self, channel_id: int, column: str) -> None:
+        if column not in {"auto_approve", "welcome_enabled"}:
+            raise ValueError(f"Unsupported channel flag: {column}")
+        await self.pool.execute(
+            f"UPDATE {self.t('channels')} SET {column} = NOT {column}, updated_at = NOW() WHERE channel_id = $1",
+            channel_id,
+        )
+
     async def remove_channel(self, channel_id: int) -> bool:
-        res = await self.pool.execute("DELETE FROM channels WHERE channel_id = $1", channel_id)
+        res = await self.pool.execute(
+            f"DELETE FROM {self.t('channels')} WHERE channel_id = $1", channel_id
+        )
         return res.endswith(" 1")
 
     async def get_channel(self, channel_id: int) -> dict[str, Any] | None:
-        row = await self.pool.fetchrow("SELECT * FROM channels WHERE channel_id = $1", channel_id)
+        row = await self.pool.fetchrow(
+            f"SELECT * FROM {self.t('channels')} WHERE channel_id = $1", channel_id
+        )
         return dict(row) if row else None
 
     async def list_channels(self) -> list[dict[str, Any]]:
-        rows = await self.pool.fetch("SELECT * FROM channels ORDER BY registered_at DESC")
+        rows = await self.pool.fetch(
+            f"SELECT * FROM {self.t('channels')} ORDER BY registered_at DESC"
+        )
         return [dict(r) for r in rows]
 
     async def increment_channel_approved(self, channel_id: int) -> None:
         await self.pool.execute(
-            "UPDATE channels SET approved_count = approved_count + 1, updated_at = NOW() WHERE channel_id = $1",
+            f"UPDATE {self.t('channels')} SET approved_count = approved_count + 1, updated_at = NOW() WHERE channel_id = $1",
             channel_id,
         )
 
@@ -376,19 +407,15 @@ class Database:
         user_chat_id: int | None,
         dedupe_seconds: int = 120,
     ) -> int | None:
-        """
-        Atomically check if (channel_id, user_id) was already claimed within dedupe_seconds.
-        Returns new join_event.id or None if duplicate.
-        """
+        j = self.t("join_events")
         async with self.pool.acquire() as conn:
             async with conn.transaction():
-                # Serialize concurrent requests for the same (channel, user) pair (signed int64 for Postgres)
                 raw_key = ((channel_id & 0xFFFFFFFF) << 32) ^ (user_id & 0xFFFFFFFF)
                 lock_key = raw_key - (1 << 64) if raw_key >= (1 << 63) else raw_key
                 await conn.execute("SELECT pg_advisory_xact_lock($1::bigint)", lock_key)
                 recent = await conn.fetchval(
-                    """
-                    SELECT id FROM join_events
+                    f"""
+                    SELECT id FROM {j}
                     WHERE channel_id = $1 AND user_id = $2
                       AND created_at >= NOW() - ($3::int * INTERVAL '1 second')
                       AND approval_status IN ('pending', 'approved')
@@ -401,8 +428,8 @@ class Database:
                 if recent is not None:
                     return None
                 new_id = await conn.fetchval(
-                    """
-                    INSERT INTO join_events (channel_id, user_id, user_chat_id, approval_status, welcome_status)
+                    f"""
+                    INSERT INTO {j} (channel_id, user_id, user_chat_id, approval_status, welcome_status)
                     VALUES ($1, $2, $3, 'pending', 'pending')
                     RETURNING id
                     """,
@@ -422,8 +449,8 @@ class Database:
         error_message: str | None = None,
     ) -> None:
         await self.pool.execute(
-            """
-            UPDATE join_events SET
+            f"""
+            UPDATE {self.t('join_events')} SET
                 approval_status = COALESCE($2, approval_status),
                 welcome_status = COALESCE($3, welcome_status),
                 welcome_sent_count = COALESCE($4, welcome_sent_count),
@@ -439,18 +466,26 @@ class Database:
         )
 
     # ---------- Unlimited Welcome Messages (Draft + Active in PostgreSQL) ----------
+    async def clear_welcome_drafts(self) -> None:
+        await self.pool.execute(f"DELETE FROM {self.t('welcome_messages')} WHERE is_active = FALSE")
+
     async def start_welcome_draft(self, admin_id: int) -> None:
-        await self.pool.execute("DELETE FROM welcome_messages WHERE is_active = FALSE")
-        await self.set_admin_state(admin_id, "welcome_builder", {"started_at": datetime.now(timezone.utc).isoformat()})
+        await self.clear_welcome_drafts()
+        await self.set_admin_state(
+            admin_id,
+            "welcome_builder",
+            {"started_at": datetime.now(timezone.utc).isoformat()},
+        )
 
     async def add_welcome_draft_item(self, payload: dict[str, Any], created_by: int) -> tuple[int, int]:
+        w = self.t("welcome_messages")
         pos = int(
-            (await self.pool.fetchval("SELECT COALESCE(MAX(position), 0) + 1 FROM welcome_messages WHERE is_active = FALSE"))
+            (await self.pool.fetchval(f"SELECT COALESCE(MAX(position), 0) + 1 FROM {w} WHERE is_active = FALSE"))
             or 1
         )
         msg_id = await self.pool.fetchval(
-            """
-            INSERT INTO welcome_messages (
+            f"""
+            INSERT INTO {w} (
                 channel_id, position, is_active, msg_type, file_id, text_content,
                 entities_json, buttons_json, src_chat_id, src_message_id, created_by
             ) VALUES (
@@ -471,9 +506,10 @@ class Database:
         return int(msg_id), pos
 
     async def append_button_to_last_draft(self, row_buttons: list[dict[str, str]]) -> int | None:
+        w = self.t("welcome_messages")
         row = await self.pool.fetchrow(
-            """
-            SELECT id, position, buttons_json FROM welcome_messages
+            f"""
+            SELECT id, position, buttons_json FROM {w}
             WHERE is_active = FALSE
             ORDER BY position DESC LIMIT 1
             """
@@ -486,31 +522,34 @@ class Database:
         buttons = list(existing or [])
         buttons.append(row_buttons)
         await self.pool.execute(
-            "UPDATE welcome_messages SET buttons_json = $2::jsonb WHERE id = $1",
+            f"UPDATE {w} SET buttons_json = $2::jsonb WHERE id = $1",
             row["id"],
             json.dumps(buttons, ensure_ascii=False),
         )
         return int(row["position"])
 
     async def activate_welcome_draft(self, admin_id: int) -> int:
+        w = self.t("welcome_messages")
+        a = self.t("admin_states")
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 cnt = int(
-                    (await conn.fetchval("SELECT COUNT(*)::int FROM welcome_messages WHERE is_active = FALSE"))
+                    (await conn.fetchval(f"SELECT COUNT(*)::int FROM {w} WHERE is_active = FALSE"))
                     or 0
                 )
                 if cnt == 0:
                     return 0
-                await conn.execute("DELETE FROM welcome_messages WHERE is_active = TRUE")
-                await conn.execute("UPDATE welcome_messages SET is_active = TRUE WHERE is_active = FALSE")
-                await conn.execute("DELETE FROM admin_states WHERE admin_id = $1", admin_id)
+                await conn.execute(f"DELETE FROM {w} WHERE is_active = TRUE")
+                await conn.execute(f"UPDATE {w} SET is_active = TRUE WHERE is_active = FALSE")
+                await conn.execute(f"DELETE FROM {a} WHERE admin_id = $1", admin_id)
                 return cnt
 
     async def clear_welcome_sequence(self, *, active_only: bool = True) -> int:
+        w = self.t("welcome_messages")
         if active_only:
-            res = await self.pool.execute("DELETE FROM welcome_messages WHERE is_active = TRUE")
+            res = await self.pool.execute(f"DELETE FROM {w} WHERE is_active = TRUE")
         else:
-            res = await self.pool.execute("DELETE FROM welcome_messages")
+            res = await self.pool.execute(f"DELETE FROM {w}")
         try:
             return int(res.split()[-1])
         except Exception:
@@ -518,8 +557,8 @@ class Database:
 
     async def get_welcome_messages(self, *, active: bool = True) -> list[dict[str, Any]]:
         rows = await self.pool.fetch(
-            """
-            SELECT * FROM welcome_messages
+            f"""
+            SELECT * FROM {self.t('welcome_messages')}
             WHERE is_active = $1
             ORDER BY position ASC, id ASC
             """,
@@ -537,8 +576,8 @@ class Database:
     # ---------- Broadcasts ----------
     async def create_broadcast_draft(self, code: str, admin_id: int, payload: dict[str, Any]) -> int:
         bid = await self.pool.fetchval(
-            """
-            INSERT INTO broadcasts (
+            f"""
+            INSERT INTO {self.t('broadcasts')} (
                 code, created_by, msg_type, file_id, text_content,
                 entities_json, buttons_json, src_chat_id, src_message_id, status
             ) VALUES (
@@ -560,8 +599,9 @@ class Database:
         return int(bid)
 
     async def append_button_to_broadcast(self, broadcast_id: int, row_buttons: list[dict[str, str]]) -> bool:
+        b = self.t("broadcasts")
         row = await self.pool.fetchrow(
-            "SELECT buttons_json FROM broadcasts WHERE id = $1 AND status = 'draft'",
+            f"SELECT buttons_json FROM {b} WHERE id = $1 AND status = 'draft'",
             broadcast_id,
         )
         if not row:
@@ -572,14 +612,29 @@ class Database:
         buttons = list(existing or [])
         buttons.append(row_buttons)
         await self.pool.execute(
-            "UPDATE broadcasts SET buttons_json = $2::jsonb WHERE id = $1",
+            f"UPDATE {b} SET buttons_json = $2::jsonb WHERE id = $1",
             broadcast_id,
             json.dumps(buttons, ensure_ascii=False),
         )
         return True
 
+    async def cancel_broadcast(self, broadcast_id: int) -> None:
+        await self.pool.execute(
+            f"UPDATE {self.t('broadcasts')} SET status = 'cancelled' WHERE id = $1 AND status = 'draft'",
+            broadcast_id,
+        )
+
+    async def mark_broadcast_running(self, broadcast_id: int, total: int) -> None:
+        await self.pool.execute(
+            f"UPDATE {self.t('broadcasts')} SET status = 'running', total_recipients = $2 WHERE id = $1",
+            broadcast_id,
+            total,
+        )
+
     async def get_broadcast(self, broadcast_id: int) -> dict[str, Any] | None:
-        row = await self.pool.fetchrow("SELECT * FROM broadcasts WHERE id = $1", broadcast_id)
+        row = await self.pool.fetchrow(
+            f"SELECT * FROM {self.t('broadcasts')} WHERE id = $1", broadcast_id
+        )
         if not row:
             return None
         d = dict(row)
@@ -599,8 +654,8 @@ class Database:
         failed: int,
     ) -> None:
         await self.pool.execute(
-            """
-            UPDATE broadcasts SET
+            f"""
+            UPDATE {self.t('broadcasts')} SET
                 status = $2,
                 total_recipients = $3,
                 sent_count = $4,
@@ -621,8 +676,8 @@ class Database:
         if not rows:
             return
         await self.pool.executemany(
-            """
-            INSERT INTO delivery_logs (broadcast_id, user_id, status, error_message)
+            f"""
+            INSERT INTO {self.t('delivery_logs')} (broadcast_id, user_id, status, error_message)
             VALUES ($1, $2, $3, $4)
             """,
             rows,
@@ -639,8 +694,8 @@ class Database:
         details: str = "",
     ) -> None:
         await self.pool.execute(
-            """
-            INSERT INTO security_events (event_type, actor_id, chat_id, chat_title, details)
+            f"""
+            INSERT INTO {self.t('security_events')} (event_type, actor_id, chat_id, chat_title, details)
             VALUES ($1, $2, $3, $4, $5)
             """,
             event_type,
@@ -652,22 +707,27 @@ class Database:
 
     # ---------- Live Statistics ----------
     async def get_stats(self) -> dict[str, int]:
+        u = self.t("users")
+        c = self.t("channels")
+        j = self.t("join_events")
+        w = self.t("welcome_messages")
+        b = self.t("broadcasts")
         row = await self.pool.fetchrow(
-            """
+            f"""
             SELECT
-                (SELECT COUNT(*)::int FROM users) AS total_users,
-                (SELECT COUNT(*)::int FROM users WHERE opted_out = FALSE AND is_blocked = FALSE AND dm_reachable = TRUE) AS eligible_users,
-                (SELECT COUNT(*)::int FROM users WHERE opted_out = TRUE) AS opted_out_users,
-                (SELECT COUNT(*)::int FROM users WHERE is_blocked = TRUE) AS blocked_users,
-                (SELECT COUNT(*)::int FROM channels WHERE is_active = TRUE) AS total_channels,
-                (SELECT COUNT(*)::int FROM join_events WHERE approval_status = 'approved') AS approved_joins,
-                (SELECT COUNT(*)::int FROM join_events WHERE welcome_status = 'delivered') AS welcomes_delivered,
-                (SELECT COUNT(*)::int FROM join_events WHERE welcome_status = 'dm_unavailable') AS welcomes_unreachable,
-                (SELECT COUNT(*)::int FROM welcome_messages WHERE is_active = TRUE) AS welcome_count,
-                (SELECT COUNT(*)::int FROM broadcasts WHERE status = 'completed') AS total_broadcasts,
-                (SELECT COALESCE(SUM(sent_count), 0)::int FROM broadcasts) AS bc_sent,
-                (SELECT COALESCE(SUM(failed_count), 0)::int FROM broadcasts) AS bc_failed,
-                (SELECT COALESCE(SUM(blocked_count), 0)::int FROM broadcasts) AS bc_blocked
+                (SELECT COUNT(*)::int FROM {u}) AS total_users,
+                (SELECT COUNT(*)::int FROM {u} WHERE opted_out = FALSE AND is_blocked = FALSE AND dm_reachable = TRUE) AS eligible_users,
+                (SELECT COUNT(*)::int FROM {u} WHERE opted_out = TRUE) AS opted_out_users,
+                (SELECT COUNT(*)::int FROM {u} WHERE is_blocked = TRUE) AS blocked_users,
+                (SELECT COUNT(*)::int FROM {c} WHERE is_active = TRUE) AS total_channels,
+                (SELECT COUNT(*)::int FROM {j} WHERE approval_status = 'approved') AS approved_joins,
+                (SELECT COUNT(*)::int FROM {j} WHERE welcome_status = 'delivered') AS welcomes_delivered,
+                (SELECT COUNT(*)::int FROM {j} WHERE welcome_status = 'dm_unavailable') AS welcomes_unreachable,
+                (SELECT COUNT(*)::int FROM {w} WHERE is_active = TRUE) AS welcome_count,
+                (SELECT COUNT(*)::int FROM {b} WHERE status = 'completed') AS total_broadcasts,
+                (SELECT COALESCE(SUM(sent_count), 0)::int FROM {b}) AS bc_sent,
+                (SELECT COALESCE(SUM(failed_count), 0)::int FROM {b}) AS bc_failed,
+                (SELECT COALESCE(SUM(blocked_count), 0)::int FROM {b}) AS bc_blocked
             """
         )
         return dict(row)

@@ -59,11 +59,7 @@ async def run_broadcast(
     recipients = await db.get_broadcast_recipients()
     total = len(recipients)
 
-    await db.pool.execute(
-        "UPDATE broadcasts SET status = 'running', total_recipients = $2 WHERE id = $1",
-        broadcast_id,
-        total,
-    )
+    await db.mark_broadcast_running(broadcast_id, total)
 
     if total == 0:
         await db.finalize_broadcast(

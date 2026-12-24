@@ -168,10 +168,7 @@ async def process_join_request(
     )
     if dm_status == "dm_unavailable" and sent_count == 0:
         await db.mark_user_blocked(user_id, False)
-        await db.pool.execute(
-            "UPDATE users SET dm_reachable = FALSE, updated_at = NOW() WHERE user_id = $1",
-            user_id,
-        )
+        await db.mark_user_dm_unreachable(user_id)
 
     await db.update_join_event(
         event_id,

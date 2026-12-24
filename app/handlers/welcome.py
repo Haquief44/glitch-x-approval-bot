@@ -170,7 +170,7 @@ async def cmd_cancel(message: Message, bot: Bot, db: Database, config: Config) -
         await deny_unauthorized(message)
         return
     await db.clear_admin_state(message.from_user.id)
-    await db.pool.execute("DELETE FROM welcome_messages WHERE is_active = FALSE")
+    await db.clear_welcome_drafts()
     settings = await db.get_settings()
     await send_rich_html(
         bot,

@@ -109,7 +109,7 @@ async def cb_broadcast_actions(query: CallbackQuery, bot: Bot, db: Database, con
     use_premium = bool(settings.get("premium_emojis", True))
 
     if action == "cancel":
-        await db.pool.execute("UPDATE broadcasts SET status = 'cancelled' WHERE id = $1 AND status = 'draft'", bid)
+        await db.cancel_broadcast(bid)
         await db.clear_admin_state(query.from_user.id)
         await send_rich_html(bot, query.message.chat.id, "{{em:check}} Broadcast cancelled.", use_premium=use_premium)
         return

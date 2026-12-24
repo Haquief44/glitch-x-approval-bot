@@ -298,16 +298,10 @@ async def cb_channel_actions(query: CallbackQuery, bot: Bot, db: Database, confi
     elif action == "info":
         await _send_channel_info(bot, db, query.message.chat.id, cid)
     elif action == "toggle":
-        await db.pool.execute(
-            "UPDATE channels SET auto_approve = NOT auto_approve, updated_at = NOW() WHERE channel_id = $1",
-            cid,
-        )
+        await db.toggle_channel_flag(cid, "auto_approve")
         await _send_channel_info(bot, db, query.message.chat.id, cid)
     elif action == "wtoggle":
-        await db.pool.execute(
-            "UPDATE channels SET welcome_enabled = NOT welcome_enabled, updated_at = NOW() WHERE channel_id = $1",
-            cid,
-        )
+        await db.toggle_channel_flag(cid, "welcome_enabled")
         await _send_channel_info(bot, db, query.message.chat.id, cid)
     elif action == "rm":
         await db.remove_channel(cid)
